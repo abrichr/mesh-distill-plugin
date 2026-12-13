@@ -5,9 +5,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use distill_core::{
-    DraftRecovery, JobId, JobSpec, JobStore, PrepareOptions, VerificationMode, prepare_dataset,
+    DraftRecovery, JobId, JobSpec, PrepareOptions, VerificationMode, prepare_dataset,
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go, grade_verdict,
@@ -188,6 +188,10 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
             "plan_job",
             "Create a durable restart-safe QLoRA SFT (+ optional #3298 DPO) job record.",
         ))
+        .item(operation::<EmptyArgs>(
+            "list_jobs",
+            "List all durable distillation jobs sorted by job ID.",
+        ))
         .item(operation::<JobIdOpArgs>(
             "run_job",
             "Admit and launch an isolated GPU trainer subprocess if no local host inference is active.",
@@ -256,7 +260,6 @@ fn register_status_and_check_ops(
     supervisor: &TrainerSupervisor,
     caps: &Arc<Mutex<NegotiatedCaps>>,
     mesh_llm_bin: String,
-    worker_python: String,
 ) {
     let sup = supervisor.clone();
     let plugin_name = plugin_name.to_string();
@@ -272,10 +275,12 @@ fn register_status_and_check_ops(
             let caps = caps.clone();
             Box::pin(async move {
                 let st = sup.status().await;
+                let jobs_dir = sup.jobs_dir().display().to_string();
                 let negotiated = caps.lock().await.clone();
                 Ok(json!({
                     "plugin_name": plugin_name,
                     "version": VERSION,
+                    "jobs_dir": jobs_dir,
                     "supervisor": st,
                     "negotiated_capabilities": negotiated,
                 }))
@@ -283,6 +288,7 @@ fn register_status_and_check_ops(
         },
     );
 
+    let check_sup = supervisor.clone();
     router.add_json_default::<EmptyArgs, Value, _>(
         json_schema_operation::<EmptyArgs>(
             "check",
@@ -290,7 +296,7 @@ fn register_status_and_check_ops(
         ),
         move |_args, _ctx| {
             let mesh_bin = mesh_llm_bin.clone();
-            let py_bin = worker_python.clone();
+            let py_bin = check_sup.worker_python().display().to_string();
             Box::pin(async move {
                 let report = tokio::task::spawn_blocking(move || run_preflight(&mesh_bin, &py_bin))
                     .await
@@ -387,8 +393,7 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
                     spec.max_seq_len = args.max_seq_len;
                     spec.lora_r = args.lora_r;
                     spec.lora_alpha = args.lora_alpha;
-                    let store = sup.store().clone();
-                    let rec = tokio::task::spawn_blocking(move || store.plan(spec))
+                    let rec = tokio::task::spawn_blocking(move || sup.open_store()?.plan(spec))
                         .await
                         .map_err(|e| PluginError::internal(format!("plan_job join failed: {e}")))?
                         .map_err(|e| match e {
@@ -403,6 +408,30 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
         );
     }
 
+    {
+        let sup = supervisor.clone();
+        router.add_json_default::<EmptyArgs, Value, _>(
+            json_schema_operation::<EmptyArgs>(
+                "list_jobs",
+                "List all durable distillation jobs sorted by job ID.",
+            ),
+            move |_args, _ctx| {
+                let sup = sup.clone();
+                Box::pin(async move {
+                    let jobs = tokio::task::spawn_blocking(move || sup.open_store()?.list())
+                        .await
+                        .map_err(|e| PluginError::internal(format!("list_jobs join failed: {e}")))?
+                        .map_err(|e| PluginError::internal(e.to_string()))?;
+                    Ok(json!({ "jobs": jobs }))
+                })
+            },
+        );
+    }
+
+    register_run_and_cancel_job_ops(router, supervisor);
+}
+
+fn register_run_and_cancel_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor) {
     {
         let sup = supervisor.clone();
         router.add_json::<JobIdOpArgs, Value, _>(
@@ -445,6 +474,16 @@ fn register_job_ops(router: &mut OperationRouter, supervisor: TrainerSupervisor)
     );
 }
 
+/// Resolve the active plugin name from `MESH_LLM_PLUGIN_NAME`, treating empty or whitespace-only values as unset.
+#[must_use]
+pub fn resolved_plugin_name_from_env() -> String {
+    std::env::var("MESH_LLM_PLUGIN_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PLUGIN_NAME.to_string())
+}
+
 /// Build the `SimplePlugin` instance for `mesh-distill`.
 #[must_use]
 pub fn build_plugin(
@@ -452,8 +491,7 @@ pub fn build_plugin(
     supervisor: TrainerSupervisor,
     obs_handle: &ObservationHandle,
 ) -> SimplePlugin {
-    let plugin_name =
-        std::env::var("MESH_LLM_PLUGIN_NAME").unwrap_or_else(|_| DEFAULT_PLUGIN_NAME.to_string());
+    let plugin_name = resolved_plugin_name_from_env();
     let manifest = build_manifest(&plugin_name);
     let capabilities = manifest.capabilities.clone();
     let metadata = PluginMetadata::new(
@@ -481,12 +519,12 @@ pub fn build_plugin(
         &supervisor,
         &caps,
         args.mesh_llm.clone(),
-        args.worker_python.display().to_string(),
     );
     register_prepare_and_compare_ops(&mut router);
     register_job_ops(&mut router, supervisor.clone());
 
     let init_caps = caps;
+    let init_settings_sup = supervisor.clone();
     let on_init_sup = supervisor;
     let on_init_obs = obs_handle.clone();
 
@@ -494,6 +532,7 @@ pub fn build_plugin(
         .with_operation_router(router)
         .on_initialize(move |request, _| {
             let init_caps = init_caps.clone();
+            let init_settings_sup = init_settings_sup.clone();
             Box::pin(async move {
                 if request.host_protocol_version != PROTOCOL_VERSION {
                     return Err(PluginError::startup_disabled(format!(
@@ -501,6 +540,10 @@ pub fn build_plugin(
                         request.host_protocol_version
                     )));
                 }
+                init_settings_sup
+                    .apply_settings_json(&request.settings_json)
+                    .await
+                    .map_err(PluginError::startup_disabled)?;
                 let has = |c: &str| request.host_capabilities.iter().any(|hc| hc == c);
                 let mut guard = init_caps.lock().await;
                 guard.inference_observation = has(host_capabilities::LOCAL_INFERENCE_OBSERVATION);
@@ -530,14 +573,13 @@ pub fn build_plugin(
 ///
 /// Returns an error if opening the `JobStore` or running the plugin runtime fails.
 pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
-    let store = JobStore::open(&args.jobs_dir).context("open durable JobStore")?;
     let policy = if args.no_preempt {
         PreemptPolicy::AllowConcurrent
     } else {
         PreemptPolicy::PreemptOnInference
     };
-    let supervisor = TrainerSupervisor::new(
-        store,
+    let supervisor = TrainerSupervisor::new_deferred(
+        args.jobs_dir.clone(),
         args.worker_python.clone(),
         args.worker_script.clone(),
         policy,
