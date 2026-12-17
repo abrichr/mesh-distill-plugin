@@ -8,8 +8,12 @@ mod schema;
 pub use capture::{
     CapturePrepError, DraftRecovery, GradeVerdict, PrepareOptions, PrepareStats, PreparedDpoRow,
     PreparedProvenanceRow, PreparedSftRow, VerificationMode, prepare_dataset,
+    prepare_open_traffic_dataset,
 };
-pub use job::{JobError, JobId, JobPhase, JobRecord, JobSpec, JobStore};
+pub use job::{
+    JobError, JobId, JobPhase, JobRecord, JobSpec, JobStore, LlamaCppExportSpec, PostTrainPipeline,
+    PostTrainPromoteSpec, PostTrainQuantizeSpec,
+};
 pub use manifest::{
     BundleManifest, PrepareFilters, PrepareManifest, PrepareOutputs, hash_directory, sha256_bytes,
     sha256_file,
@@ -18,6 +22,6 @@ pub use schema::{
     CLI_SYSTEM_PROMPT, CONTROL_SYSTEM_PROMPT, ChatMessage, CliCategory, CliTool,
     EXEC_PLAN_SYSTEM_PROMPT, EXEC_SYSTEM_PROMPT, ExecCase, ExecKind, ParseEnumError,
     ParseJsonOutcome, SchemaError, SchemaMode, Split, Task, TaskSpec, build_task_messages,
-    index_tasks_by_prompt, load_tasks, load_tasks_with_sha256, normalize_prompt,
-    parse_strict_json_object, strip_thinking,
+    index_tasks_by_prompt, load_tasks, load_tasks_with_sha256, normalize_outer_thinking,
+    normalize_prompt, parse_strict_json_object, strip_outer_thinking, strip_thinking,
 };
