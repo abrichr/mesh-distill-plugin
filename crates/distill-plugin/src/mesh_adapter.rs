@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use distill_core::{
@@ -11,6 +12,7 @@ use distill_core::{
 };
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go, grade_verdict,
+    validate_matched_cohort,
 };
 use mesh_llm_plugin::inference_observation::{InferenceObservationItem, inference_observation};
 use mesh_llm_plugin::plugin_status::plugin_status;
@@ -35,12 +37,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Default plugin identifier registered with `mesh-llm`.
 pub const DEFAULT_PLUGIN_NAME: &str = "mesh-distill";
 
-/// Aborts a spawned background task automatically when dropped.
-struct AbortOnDrop(Option<JoinHandle<()>>);
+struct ObservationTask {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    handle: Option<JoinHandle<()>>,
+}
 
-impl Drop for AbortOnDrop {
+impl Drop for ObservationTask {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        let _ = self.stop_tx.send(true);
+        if let Some(handle) = self.handle.take() {
             handle.abort();
         }
     }
@@ -48,7 +53,7 @@ impl Drop for AbortOnDrop {
 
 /// Handle owning the background `local_inference_observation.v1` subscription task.
 #[derive(Clone, Default)]
-pub struct ObservationHandle(Arc<Mutex<Option<AbortOnDrop>>>);
+pub struct ObservationHandle(Arc<Mutex<Option<ObservationTask>>>);
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -62,13 +67,32 @@ impl fmt::Debug for ObservationHandle {
 }
 
 impl ObservationHandle {
-    /// Abort and clear any active background observation task.
+    /// Stop reading new observation items, wait for any in-flight preemption to finish persisting,
+    /// and clear the task handle.
+    pub async fn shutdown(&self) {
+        let task = self.0.lock().await.take();
+        if let Some(mut obs) = task {
+            let _ = obs.stop_tx.send(true);
+            if let Some(mut handle) = obs.handle.take()
+                && tokio::time::timeout(Duration::from_secs(5), &mut handle)
+                    .await
+                    .is_err()
+            {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Immediately abort and clear any active background observation task.
     pub async fn abort(&self) {
         let _ = self.0.lock().await.take();
     }
 
-    async fn install(&self, handle: JoinHandle<()>) {
-        *self.0.lock().await = Some(AbortOnDrop(Some(handle)));
+    async fn install(&self, stop_tx: tokio::sync::watch::Sender<bool>, handle: JoinHandle<()>) {
+        *self.0.lock().await = Some(ObservationTask {
+            stop_tx,
+            handle: Some(handle),
+        });
     }
 }
 
@@ -207,11 +231,26 @@ pub fn build_manifest(plugin_name: &str) -> proto::PluginManifest {
         .build()
 }
 
+async fn wait_for_latched_stop(stop_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    while stop_rx.changed().await.is_ok() {
+        if *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
 fn spawn_observation_preemptor(
     mut context: PluginContext<'static>,
     supervisor: TrainerSupervisor,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if *stop_rx.borrow() {
+            return;
+        }
         let mut feed = match context.subscribe_inference_observation().await {
             Ok(feed) => {
                 supervisor.apply_observation_snapshot(feed.snapshot()).await;
@@ -220,38 +259,79 @@ fn spawn_observation_preemptor(
             Err(err) => {
                 tracing::info!("local inference observation not granted: {err}");
                 supervisor
-                    .set_observation_state(format!("not_granted: {err}"))
+                    .mark_observation_unavailable(format!("not_granted: {err}"))
                     .await;
                 return;
             }
         };
 
         loop {
-            match feed.next().await {
+            if *stop_rx.borrow() {
+                return;
+            }
+            let item = tokio::select! {
+                biased;
+                () = wait_for_latched_stop(&mut stop_rx) => return,
+                next_item = feed.next() => next_item,
+            };
+            match item {
                 Some(InferenceObservationItem::Batch(batch)) => {
                     supervisor.apply_observation_batch(batch).await;
                 }
                 Some(InferenceObservationItem::Overflowed) => {
-                    match context.subscribe_inference_observation().await {
-                        Ok(next) => {
-                            supervisor.apply_observation_snapshot(next.snapshot()).await;
-                            feed = next;
-                        }
-                        Err(err) => {
-                            supervisor
-                                .set_observation_state(format!("closed: {err}"))
-                                .await;
-                            return;
-                        }
+                    supervisor
+                        .mark_observation_unavailable("overflowed; resubscribing")
+                        .await;
+                    match resubscribe_observation(&mut context, &supervisor, &mut stop_rx).await {
+                        Some(next) => feed = next,
+                        None => return,
                     }
                 }
                 None => {
-                    supervisor.set_observation_state("closed").await;
+                    supervisor.mark_observation_unavailable("closed").await;
                     return;
                 }
             }
         }
     })
+}
+
+async fn resubscribe_observation(
+    context: &mut PluginContext<'static>,
+    supervisor: &TrainerSupervisor,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<mesh_llm_plugin::inference_observation::InferenceObservationFeed> {
+    if *stop_rx.borrow() {
+        return None;
+    }
+    match context.subscribe_inference_observation().await {
+        Ok(next) => {
+            supervisor.apply_observation_snapshot(next.snapshot()).await;
+            return Some(next);
+        }
+        Err(err) => {
+            supervisor
+                .mark_observation_unavailable(format!("closed: {err}"))
+                .await;
+        }
+    }
+    loop {
+        if *stop_rx.borrow() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_latched_stop(stop_rx) => return None,
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        if *stop_rx.borrow() {
+            return None;
+        }
+        if let Ok(next) = context.subscribe_inference_observation().await {
+            supervisor.apply_observation_snapshot(next.snapshot()).await;
+            return Some(next);
+        }
+    }
 }
 
 fn register_status_and_check_ops(
@@ -315,6 +395,12 @@ fn register_prepare_and_compare_ops(router: &mut OperationRouter) {
         ),
         move |args, _ctx| {
             Box::pin(async move {
+                if args.min_score > 100 {
+                    return Err(PluginError::invalid_params(format!(
+                        "min_score must be in 0..=100 (got {})",
+                        args.min_score
+                    )));
+                }
                 let manifest = tokio::task::spawn_blocking(move || {
                     let opts = PrepareOptions {
                         min_drafts: args.min_drafts,
@@ -361,6 +447,9 @@ fn register_prepare_and_compare_ops(router: &mut OperationRouter) {
                     .map_err(|e| PluginError::invalid_params(format!("parse base: {e}")))?;
                 let tuned: EvalReport = serde_json::from_str(&tuned_raw)
                     .map_err(|e| PluginError::invalid_params(format!("parse tuned: {e}")))?;
+                validate_matched_cohort(&base, &tuned).map_err(|reason| {
+                    PluginError::invalid_params(format!("cohort mismatch: {reason}"))
+                })?;
                 let verdict =
                     evaluate_go_no_go(&base.summary, &tuned.summary, GateThresholds::default());
                 let wlt = compute_win_loss_tie(&base, &tuned, "eval");
@@ -545,8 +634,12 @@ pub fn build_plugin(
                     .await
                     .map_err(PluginError::startup_disabled)?;
                 let has = |c: &str| request.host_capabilities.iter().any(|hc| hc == c);
+                let supports_obs = has(host_capabilities::LOCAL_INFERENCE_OBSERVATION);
+                if supports_obs {
+                    init_settings_sup.require_live_observation().await;
+                }
                 let mut guard = init_caps.lock().await;
-                guard.inference_observation = has(host_capabilities::LOCAL_INFERENCE_OBSERVATION);
+                guard.inference_observation = supports_obs;
                 guard.plugin_status = has(host_capabilities::PLUGIN_STATUS);
                 Ok(())
             })
@@ -557,8 +650,9 @@ pub fn build_plugin(
             let owned = context.owned();
             Box::pin(async move {
                 if owned.host_supports(host_capabilities::LOCAL_INFERENCE_OBSERVATION) {
-                    let handle = spawn_observation_preemptor(owned, sup);
-                    obs.install(handle).await;
+                    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                    let handle = spawn_observation_preemptor(owned, sup, stop_rx);
+                    obs.install(stop_tx, handle).await;
                 } else {
                     sup.set_observation_state("host_unsupported").await;
                 }
@@ -592,7 +686,7 @@ pub async fn run_mesh_plugin(args: PluginArgs) -> Result<()> {
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
 
+    obs_handle.shutdown().await;
     supervisor.shutdown().await;
-    obs_handle.abort().await;
     res
 }

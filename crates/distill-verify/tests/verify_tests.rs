@@ -6,6 +6,7 @@ use distill_core::{CliCategory, CliTool, ExecCase, ExecKind, SchemaMode, Split, 
 use distill_verify::{
     Decision, EvalReport, GateThresholds, SplitSummary, canonical_equal, compute_win_loss_tie,
     evaluate_go_no_go, format_comparison_markdown, grade_task, grade_verdict, summarize_results,
+    validate_matched_cohort,
 };
 use serde_json::json;
 
@@ -190,6 +191,15 @@ fn go_no_go_rejects_style_only_gain_and_accepts_real_reasoning_gain() {
         Decision::NoGo,
         "empty eval split must fail closed"
     );
+
+    let mut req_err_base = base;
+    req_err_base.get_mut("eval").unwrap().request_errors = 1;
+    let v5 = evaluate_go_no_go(&req_err_base, &real_gain, GateThresholds::default());
+    assert_eq!(
+        v5.decision,
+        Decision::NoGo,
+        "nonzero request_errors must veto GO in Rust just as in Python"
+    );
 }
 
 #[test]
@@ -361,6 +371,7 @@ fn cli_ops_control_rubrics_and_report_comparison_formatting() {
         model: "Qwen3-4B-Base".to_string(),
         base_url: None,
         tasks_file: Some("tasks.jsonl".to_string()),
+        tasks_sha256: Some("abc".to_string()),
         model_sha256: None,
         summary: summarize_results(&base_results),
         results: base_results,
@@ -369,10 +380,18 @@ fn cli_ops_control_rubrics_and_report_comparison_formatting() {
         model: "Qwen3-4B-Distill".to_string(),
         base_url: None,
         tasks_file: Some("tasks.jsonl".to_string()),
+        tasks_sha256: Some("abc".to_string()),
         model_sha256: None,
         summary: summarize_results(&tuned_results),
         results: tuned_results,
     };
+    validate_matched_cohort(&base_rep, &tuned_rep).expect("identical task cohorts match");
+    let mut mismatched = tuned_rep.clone();
+    mismatched.tasks_sha256 = Some("different".to_string());
+    assert!(validate_matched_cohort(&base_rep, &mismatched).is_err());
+    let mut diff_ids = tuned_rep.clone();
+    diff_ids.results[0].task_id = "cli-999".to_string();
+    assert!(validate_matched_cohort(&base_rep, &diff_ids).is_err());
     let wlt = compute_win_loss_tie(&base_rep, &tuned_rep, "eval");
     assert_eq!(wlt.wins, 1);
     assert_eq!(wlt.losses, 0);

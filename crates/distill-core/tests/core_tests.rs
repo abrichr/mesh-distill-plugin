@@ -297,6 +297,72 @@ fn job_store_persists_atomically_and_blocks_terminal_reentry() {
         store.plan(nan_spec),
         Err(JobError::InvalidSpec(_))
     ));
+
+    let claimable = store
+        .plan(JobSpec::new(
+            "Qwen/Qwen3-4B".to_string(),
+            dir.path().join("train_sft.jsonl"),
+            dir.path().join("out2"),
+        ))
+        .unwrap();
+    let (claimed, prev_phase) = store
+        .claim_for_run(&claimable.id, Some("worker claimed".into()))
+        .unwrap();
+    assert_eq!(prev_phase, JobPhase::Planned);
+    assert_eq!(claimed.phase, JobPhase::RunningSft);
+    assert!(matches!(
+        store.claim_for_run(&claimable.id, None),
+        Err(JobError::NotStartable { .. })
+    ));
+    let with_pgid = store.set_worker_pgid(&claimable.id, Some(4242)).unwrap();
+    assert_eq!(with_pgid.worker_pgid, Some(4242));
+    let rolled = store
+        .rollback_claim(&claimable.id, prev_phase, Some("spawn failed".into()))
+        .unwrap();
+    assert_eq!(rolled.phase, JobPhase::Planned);
+    assert_eq!(rolled.preempt_count, 0);
+    assert_eq!(rolled.worker_pgid, None);
+
+    // `plan_with_id` must preserve an active job when spec matches and reject conflicting specs.
+    let (reclaimed, _) = store.claim_for_run(&claimable.id, None).unwrap();
+    let replay = store
+        .plan_with_id(claimable.id.clone(), claimable.spec.clone())
+        .unwrap();
+    assert_eq!(replay.phase, JobPhase::RunningSft);
+    let mut diff_spec = claimable.spec.clone();
+    diff_spec.lora_r = 32;
+    assert!(matches!(
+        store.plan_with_id(claimable.id.clone(), diff_spec),
+        Err(JobError::InvalidSpec(_))
+    ));
+
+    // Cross-process `request_cancel` before PGID registration invalidates the launch claim token.
+    let tok = reclaimed.claim_token.as_deref().unwrap();
+    let cancelled = store
+        .request_cancel(&claimable.id, Some("cli cancel".into()))
+        .unwrap();
+    assert_eq!(cancelled.phase, JobPhase::Cancelled);
+    assert!(matches!(
+        store.register_worker_for_claim(&claimable.id, tok, Some(9999), None),
+        Err(JobError::NotStartable {
+            phase: JobPhase::Cancelled,
+            ..
+        })
+    ));
+
+    // Abandoned `RunningSft` claim whose worker is verified dead is recovered on next start.
+    let abandoned = store
+        .plan(JobSpec::new(
+            "Qwen/Qwen3-4B".to_string(),
+            dir.path().join("train_sft.jsonl"),
+            dir.path().join("out3"),
+        ))
+        .unwrap();
+    let _ = store.claim_for_run(&abandoned.id, None).unwrap();
+    let (_, recovered_prev) = store
+        .claim_for_run_with_liveness(&abandoned.id, None, |_, _| false)
+        .unwrap();
+    assert_eq!(recovered_prev, JobPhase::Planned);
 }
 
 #[cfg(unix)]

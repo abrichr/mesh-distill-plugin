@@ -65,6 +65,9 @@ pub struct SplitSummary {
     /// Percentage of tasks flagged `should_escalate == true`.
     #[serde(default)]
     pub escalation_rate_pct: f64,
+    /// Number of HTTP or transport request errors encountered while grading this split.
+    #[serde(default)]
+    pub request_errors: usize,
     /// Median wall-clock completion latency in milliseconds.
     #[serde(default)]
     pub latency_p50_ms: f64,
@@ -87,6 +90,9 @@ pub struct EvalReport {
     /// Source benchmark task JSONL filename or path.
     #[serde(default)]
     pub tasks_file: Option<String>,
+    /// Optional SHA-256 of the benchmark task JSONL content evaluated in this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks_sha256: Option<String>,
     /// Optional whole-file SHA-256 of the evaluated local GGUF artifact (binds promotion to evaluated weights).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_sha256: Option<String>,
@@ -150,6 +156,7 @@ pub fn summarize_results(results: &[GradedTaskResult]) -> BTreeMap<String, Split
                 mean_reasoning_score: round1(mean_reasoning),
                 grounding_violation_pct: round1(100.0 * count_f64(grounding) / total_f),
                 escalation_rate_pct: round1(100.0 * count_f64(escalations) / total_f),
+                request_errors: 0,
                 latency_p50_ms: percentile(&latencies, 50.0),
                 latency_p95_ms: percentile(&latencies, 95.0),
                 check_rates_pct,
@@ -284,6 +291,52 @@ pub struct GoNoGoVerdict {
     pub gates: GateCheckResults,
 }
 
+/// Verify that `base` and `tuned` reports evaluated the exact same benchmark cohort and content.
+///
+/// # Errors
+///
+/// Returns an explanatory message if task IDs, splits, split counts, or `tasks_sha256` differ.
+pub fn validate_matched_cohort(base: &EvalReport, tuned: &EvalReport) -> Result<(), String> {
+    if base.tasks_sha256 != tuned.tasks_sha256 {
+        return Err(format!(
+            "benchmark tasks_sha256 mismatch between base ({:?}) and tuned ({:?})",
+            base.tasks_sha256, tuned.tasks_sha256
+        ));
+    }
+    for split in ["eval", "control"] {
+        let b_cnt = base.summary.get(split).map_or(0, |s| s.count);
+        let t_cnt = tuned.summary.get(split).map_or(0, |s| s.count);
+        if b_cnt != t_cnt {
+            return Err(format!(
+                "split `{split}` count mismatch between base ({b_cnt}) and tuned ({t_cnt})"
+            ));
+        }
+    }
+    if !base.results.is_empty() || !tuned.results.is_empty() {
+        let base_ids: BTreeSet<(&str, &str)> = base
+            .results
+            .iter()
+            .map(|r| (r.task_id.as_str(), r.split.as_str()))
+            .collect();
+        let tuned_ids: BTreeSet<(&str, &str)> = tuned
+            .results
+            .iter()
+            .map(|r| (r.task_id.as_str(), r.split.as_str()))
+            .collect();
+        if base_ids.len() != base.results.len() || tuned_ids.len() != tuned.results.len() {
+            return Err(
+                "evaluation report contains duplicate (task_id, split) entries".to_string(),
+            );
+        }
+        if base_ids.is_empty() || base_ids != tuned_ids {
+            return Err(
+                "base and tuned reports do not cover the same (task_id, split) cohort".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate pre-registered `#2575` Go/No-Go promotion gates.
 #[must_use]
 pub fn evaluate_go_no_go(
@@ -305,7 +358,14 @@ pub fn evaluate_go_no_go(
     let eval_escalation_pp_delta = round1(a_eval.escalation_rate_pct - b_eval.escalation_rate_pct);
     let control_strict_pass_pp_delta = round1(a_ctrl.strict_pass_pct - b_ctrl.strict_pass_pct);
 
-    let has_eval = b_eval.count > 0 && a_eval.count > 0;
+    let has_eval = b_eval.count > 0
+        && a_eval.count > 0
+        && b_eval.request_errors == 0
+        && a_eval.request_errors == 0;
+    let has_ctrl = b_ctrl.count > 0
+        && a_ctrl.count > 0
+        && b_ctrl.request_errors == 0
+        && a_ctrl.request_errors == 0;
     let gates = GateCheckResults {
         reasoning_gain: GateStatus::from(
             has_eval && eval_reasoning_delta >= thresholds.min_eval_reasoning_delta,
@@ -314,9 +374,7 @@ pub fn evaluate_go_no_go(
             has_eval && eval_strict_pass_pp_delta >= thresholds.min_eval_strict_pass_pp_delta,
         ),
         no_control_regression: GateStatus::from(
-            b_ctrl.count > 0
-                && a_ctrl.count > 0
-                && control_strict_pass_pp_delta >= thresholds.min_control_strict_pass_pp_delta,
+            has_ctrl && control_strict_pass_pp_delta >= thresholds.min_control_strict_pass_pp_delta,
         ),
         no_grounding_regression: GateStatus::from(
             has_eval && eval_grounding_violation_pp_delta <= 0.0,
