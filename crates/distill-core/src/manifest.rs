@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::capture::{PrepareOptions, PrepareStats, VerificationMode};
+use crate::redact::SecretPolicy;
 
 /// Compute lowercase hex SHA-256 of an in-memory byte slice.
 #[must_use]
@@ -18,6 +19,24 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Compute lowercase hex SHA-256 by streaming from an arbitrary reader.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if reading from `reader` fails.
+pub fn sha256_reader<R: Read>(reader: &mut R) -> Result<String, std::io::Error> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Compute lowercase hex SHA-256 of a file on disk without loading it entirely into RAM.
 ///
 /// # Errors
@@ -25,16 +44,7 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 /// Returns [`std::io::Error`] if the file cannot be opened or read.
 pub fn sha256_file(path: impl AsRef<Path>) -> Result<String, std::io::Error> {
     let mut file = File::open(path.as_ref())?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0_u8; 16 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    sha256_reader(&mut file)
 }
 
 /// Compute relative path -> SHA-256 map for every regular file under `root`.
@@ -104,6 +114,10 @@ fn basename_str(path: &Path) -> String {
     )
 }
 
+const fn default_historical_secret_policy() -> SecretPolicy {
+    SecretPolicy::Off
+}
+
 /// Filter summary stored inside [`PrepareManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrepareFilters {
@@ -115,6 +129,12 @@ pub struct PrepareFilters {
     pub min_score: u32,
     /// Whether verified `#3298` worker drafts were eligible to rescue unverified reducer finals.
     pub recover_verified_drafts: bool,
+    /// Credential/secret handling policy applied during preparation.
+    #[serde(default = "default_historical_secret_policy")]
+    pub secret_policy: SecretPolicy,
+    /// Whether email addresses were additionally scrubbed/checked during preparation.
+    #[serde(default)]
+    pub redact_emails: bool,
 }
 
 /// Sanitized output filenames inside [`PrepareManifest`].
@@ -167,6 +187,8 @@ impl PrepareManifest {
                 require_grade_pass,
                 min_score,
                 recover_verified_drafts: options.draft_recovery.is_enabled(),
+                secret_policy: options.secret_policy,
+                redact_emails: options.redact_emails,
             },
             stats,
             outputs: PrepareOutputs {

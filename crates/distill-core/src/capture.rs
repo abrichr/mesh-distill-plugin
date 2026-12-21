@@ -10,6 +10,9 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::manifest::PrepareManifest;
+use crate::redact::{
+    SecretPolicy, messages_have_secrets, redact_messages, redact_text, text_has_secrets,
+};
 use crate::schema::{
     ChatMessage, ParseJsonOutcome, SchemaError, Task, TaskSpec, index_tasks_by_prompt, load_tasks,
     normalize_outer_thinking, normalize_prompt, parse_strict_json_object, strip_outer_thinking,
@@ -100,6 +103,12 @@ pub struct PrepareOptions {
     pub verification: VerificationMode,
     /// `#3298` worker-draft recovery policy.
     pub draft_recovery: DraftRecovery,
+    /// Credential/secret handling policy applied to prepared SFT and DPO outputs (`Redact` by default).
+    #[serde(default)]
+    pub secret_policy: SecretPolicy,
+    /// Also scrub or drop email addresses in addition to credentials/secrets.
+    #[serde(default)]
+    pub redact_emails: bool,
 }
 
 impl Default for PrepareOptions {
@@ -108,6 +117,8 @@ impl Default for PrepareOptions {
             min_drafts: 1,
             verification: VerificationMode::default(),
             draft_recovery: DraftRecovery::Disabled,
+            secret_policy: SecretPolicy::Redact,
+            redact_emails: false,
         }
     }
 }
@@ -145,6 +156,12 @@ pub struct PrepareStats {
     pub kept_recovered_drafts: usize,
     /// Total `#3298` worker-draft preference pairs written to `train_dpo.jsonl`.
     pub kept_dpo_pairs: usize,
+    /// Turns skipped because they contained secrets under `SecretPolicy::Drop`.
+    #[serde(default)]
+    pub skipped_secret_turns: usize,
+    /// Kept turns that had one or more secrets/emails scrubbed under `SecretPolicy::Redact`.
+    #[serde(default)]
+    pub redacted_turns: usize,
 }
 
 /// One chat-format SFT row (`train_sft.jsonl`).
@@ -469,6 +486,7 @@ struct PrepAccumulator {
     kept_sft: Vec<PreparedSftRow>,
     kept_meta: Vec<PreparedProvenanceRow>,
     kept_dpo: Vec<Option<PreparedDpoRow>>,
+    kept_redacted: Vec<bool>,
 }
 
 impl PrepAccumulator {
@@ -478,17 +496,56 @@ impl PrepAccumulator {
             kept_sft: Vec::new(),
             kept_meta: Vec::new(),
             kept_dpo: Vec::new(),
+            kept_redacted: Vec::new(),
         }
     }
 
     fn store_or_upgrade(
         &mut self,
         norm: String,
-        new_sft: PreparedSftRow,
-        new_meta: PreparedProvenanceRow,
-        dpo_pair: Option<PreparedDpoRow>,
+        mut new_sft: PreparedSftRow,
+        mut new_meta: PreparedProvenanceRow,
+        mut dpo_pair: Option<PreparedDpoRow>,
+        options: &PrepareOptions,
         stats: &mut PrepareStats,
     ) {
+        let mut was_redacted = false;
+        match options.secret_policy {
+            SecretPolicy::Off => {}
+            SecretPolicy::Drop => {
+                let sft_secret = messages_have_secrets(&new_sft.messages, options.redact_emails);
+                let dpo_secret = dpo_pair.as_ref().is_some_and(|d| {
+                    messages_have_secrets(&d.prompt_messages, options.redact_emails)
+                        || text_has_secrets(&d.chosen, options.redact_emails)
+                        || text_has_secrets(&d.rejected, options.redact_emails)
+                });
+                if sft_secret || dpo_secret {
+                    stats.skipped_secret_turns += 1;
+                    return;
+                }
+            }
+            SecretPolicy::Redact => {
+                let mut hits = redact_messages(&mut new_sft.messages, options.redact_emails);
+                let _ = redact_messages(&mut new_meta.messages, options.redact_emails);
+                if let Some(dpo) = dpo_pair.as_mut() {
+                    hits += redact_messages(&mut dpo.prompt_messages, options.redact_emails);
+                    let (chosen, c_hits) = redact_text(&dpo.chosen, options.redact_emails);
+                    if c_hits > 0 {
+                        dpo.chosen = chosen;
+                        hits += c_hits;
+                    }
+                    let (rejected, r_hits) = redact_text(&dpo.rejected, options.redact_emails);
+                    if r_hits > 0 {
+                        dpo.rejected = rejected;
+                        hits += r_hits;
+                    }
+                }
+                if dpo_pair.as_ref().is_some_and(|d| d.chosen == d.rejected) {
+                    dpo_pair = None;
+                }
+                was_redacted = hits > 0;
+            }
+        }
         if let Some(&prev_idx) = self.seen_index.get(&norm) {
             stats.skipped_duplicate_prompt += 1;
             if let (Some(new_s), Some(prev_s)) = (
@@ -499,6 +556,7 @@ impl PrepAccumulator {
                 self.kept_sft[prev_idx] = new_sft;
                 self.kept_meta[prev_idx] = new_meta;
                 self.kept_dpo[prev_idx] = dpo_pair;
+                self.kept_redacted[prev_idx] = was_redacted;
             }
             return;
         }
@@ -507,6 +565,7 @@ impl PrepAccumulator {
         self.kept_sft.push(new_sft);
         self.kept_meta.push(new_meta);
         self.kept_dpo.push(dpo_pair);
+        self.kept_redacted.push(was_redacted);
     }
 
     fn ingest_record<F>(
@@ -622,7 +681,7 @@ impl PrepAccumulator {
             sft_messages,
         );
 
-        self.store_or_upgrade(norm, new_sft, new_meta, dpo_pair, stats);
+        self.store_or_upgrade(norm, new_sft, new_meta, dpo_pair, options, stats);
     }
 }
 
@@ -743,6 +802,7 @@ where
 
     let dpo_rows: Vec<PreparedDpoRow> = acc.kept_dpo.into_iter().flatten().collect();
     stats.kept_examples = acc.kept_meta.len();
+    stats.redacted_turns = acc.kept_redacted.iter().filter(|&&r| r).count();
     stats.kept_replay = acc
         .kept_meta
         .iter()
@@ -773,11 +833,21 @@ fn write_prepared_outputs(
         path: out_dir.display().to_string(),
         source,
     })?;
+    // Remove any previous manifest before overwriting dataset files so an interrupted
+    // in-place run cannot leave stale redaction metadata paired with newly written rows.
+    let manifest_path = out_dir.join("manifest.json");
+    if let Err(err) = fs::remove_file(&manifest_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(CapturePrepError::Io {
+            path: manifest_path.display().to_string(),
+            source: err,
+        });
+    }
     write_jsonl(&out_dir.join("train_sft.jsonl"), sft_rows)?;
     write_jsonl(&out_dir.join("train_provenance.jsonl"), meta_rows)?;
     write_jsonl(&out_dir.join("train_dpo.jsonl"), dpo_rows)?;
 
-    let manifest_path = out_dir.join("manifest.json");
     let mut manifest_bytes = serde_json::to_vec_pretty(manifest)?;
     manifest_bytes.push(b'\n');
     write_bytes_atomic(&manifest_path, &manifest_bytes)?;
@@ -1159,7 +1229,7 @@ impl PrepAccumulator {
         );
         new_meta.task_id = Some(synthetic_id);
         new_meta.split = Some("open_traffic".to_string());
-        self.store_or_upgrade(dedup_key, new_sft, new_meta, dpo_pair, stats);
+        self.store_or_upgrade(dedup_key, new_sft, new_meta, dpo_pair, options, stats);
     }
 }
 
@@ -1240,6 +1310,7 @@ where
 
     let dpo_rows: Vec<PreparedDpoRow> = acc.kept_dpo.into_iter().flatten().collect();
     stats.kept_examples = acc.kept_meta.len();
+    stats.redacted_turns = acc.kept_redacted.iter().filter(|&&r| r).count();
     stats.kept_refined = acc.kept_meta.iter().filter(|m| m.refined).count();
     stats.kept_multi_draft = acc.kept_meta.iter().filter(|m| m.num_drafts >= 2).count();
     stats.kept_recovered_drafts = acc

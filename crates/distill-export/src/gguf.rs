@@ -1139,3 +1139,170 @@ pub fn rollback_promotion(slot_dir: impl AsRef<Path>) -> Result<PromotedSlot, Ex
     write_slot_atomic(slot_dir, &active_json_path, &restored)?;
     Ok(restored)
 }
+
+/// Inspection snapshot of a promotion slot directory (`active.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotedSlotStatus {
+    /// Promotion slot directory inspected.
+    pub slot_dir: PathBuf,
+    /// Whether `active.json` exists and points to a promoted GGUF.
+    pub has_active: bool,
+    /// Active promoted GGUF path, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_gguf: Option<PathBuf>,
+    /// Recorded SHA-256 of `active_gguf`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sha256: Option<String>,
+    /// Whether `active_gguf` currently exists on disk as a regular file.
+    pub active_file_exists: bool,
+    /// Size of `active_gguf` in bytes when present on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_file_bytes: Option<u64>,
+    /// `Some(true)`/`Some(false)` when whole-file SHA-256 verification was requested; `None` when skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sha256_verified: Option<bool>,
+    /// Recorded rollback target path, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_gguf: Option<PathBuf>,
+    /// Whether a rollback target is recorded and currently exists on disk.
+    pub rollback_available: bool,
+}
+
+const MAX_ACTIVE_SLOT_JSON_BYTES: u64 = 1024 * 1024;
+
+fn open_regular_readonly_nofollow(path: &Path) -> Result<(File, fs::Metadata), ExportError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ExportError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlinked slot file",
+            ),
+        });
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|source| ExportError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| ExportError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ExportError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing non-regular slot file",
+            ),
+        });
+    }
+    Ok((file, meta))
+}
+
+fn read_slot_active_json(slot_dir: &Path) -> Result<Option<PromotedSlot>, ExportError> {
+    let lock_path = slot_dir.join(".slot.lock");
+    let _shared_lock = match open_regular_readonly_nofollow(&lock_path) {
+        Ok((lock_file, _)) => {
+            lock_file.lock_shared().map_err(|source| ExportError::Io {
+                path: lock_path.display().to_string(),
+                source,
+            })?;
+            Some(lock_file)
+        }
+        Err(ExportError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            None
+        }
+        Err(err) => return Err(err),
+    };
+    let active_json_path = slot_dir.join("active.json");
+    let (file, meta) = match open_regular_readonly_nofollow(&active_json_path) {
+        Ok(pair) => pair,
+        Err(ExportError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    if meta.len() > MAX_ACTIVE_SLOT_JSON_BYTES {
+        return Err(ExportError::Io {
+            path: active_json_path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "active.json exceeds 1 MiB limit",
+            ),
+        });
+    }
+    let mut raw = String::new();
+    file.take(MAX_ACTIVE_SLOT_JSON_BYTES)
+        .read_to_string(&mut raw)
+        .map_err(|source| ExportError::Io {
+            path: active_json_path.display().to_string(),
+            source,
+        })?;
+    let slot: PromotedSlot = serde_json::from_str(&raw)?;
+    Ok(Some(slot))
+}
+
+/// Inspect `slot_dir/active.json` (optionally verifying whole-file SHA-256 of `active_gguf`).
+///
+/// # Errors
+///
+/// Returns [`ExportError`] if `active.json` exists but cannot be read or parsed.
+pub fn inspect_promoted_slot(
+    slot_dir: impl AsRef<Path>,
+    verify_sha256: bool,
+) -> Result<PromotedSlotStatus, ExportError> {
+    let slot_dir = slot_dir.as_ref();
+    let Some(slot) = read_slot_active_json(slot_dir)? else {
+        return Ok(PromotedSlotStatus {
+            slot_dir: slot_dir.to_path_buf(),
+            has_active: false,
+            active_gguf: None,
+            active_sha256: None,
+            active_file_exists: false,
+            active_file_bytes: None,
+            active_sha256_verified: None,
+            previous_gguf: None,
+            rollback_available: false,
+        });
+    };
+    let (active_file_exists, active_file_bytes, active_sha256_verified) =
+        match open_regular_readonly_nofollow(&slot.active_gguf) {
+            Ok((mut file, meta)) => {
+                let verified = if verify_sha256 {
+                    Some(
+                        distill_core::sha256_reader(&mut file)
+                            .is_ok_and(|actual| actual.eq_ignore_ascii_case(&slot.active_sha256)),
+                    )
+                } else {
+                    None
+                };
+                (true, Some(meta.len()), verified)
+            }
+            Err(_) => (false, None, verify_sha256.then_some(false)),
+        };
+    let rollback_available = slot
+        .previous_gguf
+        .as_ref()
+        .is_some_and(|p| open_regular_readonly_nofollow(p).is_ok());
+    Ok(PromotedSlotStatus {
+        slot_dir: slot_dir.to_path_buf(),
+        has_active: true,
+        active_gguf: Some(slot.active_gguf),
+        active_sha256: Some(slot.active_sha256),
+        active_file_exists,
+        active_file_bytes,
+        active_sha256_verified,
+        previous_gguf: slot.previous_gguf,
+        rollback_available,
+    })
+}

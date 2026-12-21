@@ -59,6 +59,16 @@ pub enum SupervisorError {
         /// Current non-startable phase.
         phase: JobPhase,
     },
+    /// GPU admission was refused because the host temperature exceeded the configured thermal limit.
+    #[error(
+        "admission denied: host temperature {current_celsius}C meets or exceeds thermal limit {max_celsius}C"
+    )]
+    ThermalThrottled {
+        /// Maximum live sensor temperature in degrees Celsius.
+        current_celsius: u32,
+        /// Configured thermal ceiling in degrees Celsius.
+        max_celsius: u32,
+    },
     /// Spawning or feeding the isolated GPU worker subprocess failed.
     #[error("failed to launch isolated trainer worker `{command}`: {source}")]
     WorkerSpawn {
@@ -110,6 +120,9 @@ pub struct SupervisorStatus {
     /// Configured idle-GPU auto-resume cooldown in seconds (`0` when disabled).
     #[serde(default)]
     pub auto_resume_idle_secs: u64,
+    /// Configured maximum host temperature in degrees Celsius before deferring training (`None` when disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temp_celsius: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -126,6 +139,7 @@ struct HostPluginSettings {
     worker_script: Option<String>,
     preempt_on_inference: Option<bool>,
     auto_resume_idle_secs: Option<u64>,
+    max_temp_celsius: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +209,7 @@ struct SupervisorInner {
     preempt_policy: PreemptPolicy,
     auto_resume_cooldown: Option<Duration>,
     auto_resume_generation: u64,
+    max_temp_celsius: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +311,7 @@ impl TrainerSupervisor {
                 preempt_policy,
                 auto_resume_cooldown: None,
                 auto_resume_generation: 0,
+                max_temp_celsius: None,
             })),
             active_progress: Arc::new(RwLock::new(None)),
             finalizing_notify: Arc::new(tokio::sync::Notify::new()),
@@ -428,6 +444,19 @@ impl TrainerSupervisor {
             }
         };
 
+        let new_max_temp = match parsed.max_temp_celsius {
+            Some(0) => Some(None),
+            Some(c) if (40..=110).contains(&c) => Some(Some(c)),
+            Some(bad) => {
+                return Err(format!(
+                    "plugin setting `max_temp_celsius` must be 0 (disabled) or in 40..=110 (got {bad})"
+                ));
+            }
+            None => None,
+        };
+        let new_python = parse_nonempty_path(parsed.worker_python, "worker_python")?;
+        let new_script = parse_nonempty_path(parsed.worker_script, "worker_script")?;
+
         let new_store = if let Some(dir) = dir_to_open {
             let opened = tokio::task::spawn_blocking(move || JobStore::open(&dir))
                 .await
@@ -437,9 +466,6 @@ impl TrainerSupervisor {
         } else {
             None
         };
-
-        let new_python = parse_nonempty_path(parsed.worker_python, "worker_python")?;
-        let new_script = parse_nonempty_path(parsed.worker_script, "worker_script")?;
 
         {
             let mut cfg = self
@@ -465,11 +491,20 @@ impl TrainerSupervisor {
                 PreemptPolicy::AllowConcurrent
             };
         }
+        if let Some(limit) = new_max_temp {
+            self.set_max_temp_celsius(limit).await;
+        }
         if let Some(secs) = parsed.auto_resume_idle_secs {
             self.set_auto_resume_cooldown((secs > 0).then(|| Duration::from_secs(secs)))
                 .await;
         }
         Ok(())
+    }
+
+    /// Configure maximum host temperature (in degrees Celsius) allowed before deferring job admission.
+    pub async fn set_max_temp_celsius(&self, max_celsius: Option<u32>) {
+        let mut guard = self.inner.lock().await;
+        guard.max_temp_celsius = max_celsius;
     }
 
     /// Configure automatic idle-GPU resumption of `Preempted` jobs (`None` or zero disables).
@@ -682,6 +717,17 @@ impl TrainerSupervisor {
         for rec in records {
             match self.start_job_internal(&rec.id, Some(active_gen)).await {
                 Ok(_) => return,
+                Err(SupervisorError::ThermalThrottled {
+                    current_celsius,
+                    max_celsius,
+                }) => {
+                    tracing::info!(
+                        "deferring auto-resume of {}: host temperature {current_celsius}C >= {max_celsius}C",
+                        rec.id
+                    );
+                    // `enforce_thermal_ceiling` already released the admission slot and rescheduled auto-resume.
+                    return;
+                }
                 Err(
                     SupervisorError::InvalidStartPhase { .. }
                     | SupervisorError::Job(JobError::NotFound(_)),
@@ -696,30 +742,8 @@ impl TrainerSupervisor {
                     ),
                 ) => {
                     tracing::warn!("deferring failed auto-resume candidate {}", rec.id);
-                    let id_reload = rec.id.clone();
-                    let st_reload = store.clone();
-                    let stamp = tokio::task::spawn_blocking(move || {
-                        st_reload.load(&id_reload).map(|r| r.updated_at_unix_secs)
-                    })
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(rec.updated_at_unix_secs);
-                    let next_gen_opt = {
-                        let mut guard = self.inner.lock().await;
-                        guard.auto_resume_deferred.insert(rec.id.clone(), stamp);
-                        let obs_ok = guard.freshness != ObservationFreshness::AwaitingSnapshot
-                            || guard.preempt_policy == PreemptPolicy::AllowConcurrent;
-                        (!guard.shutting_down
-                            && guard.auto_resume_cooldown.is_some()
-                            && obs_ok
-                            && guard.active_inferences.is_empty()
-                            && guard.running.is_none()
-                            && guard.admitting.is_none()
-                            && guard.finalizing.is_empty())
-                        .then_some(guard.auto_resume_generation)
-                    };
-                    let Some(next_gen) = next_gen_opt else {
+                    let Some(next_gen) = self.defer_auto_resume_candidate(&store, &rec).await
+                    else {
                         return;
                     };
                     active_gen = next_gen;
@@ -730,6 +754,30 @@ impl TrainerSupervisor {
                 }
             }
         }
+    }
+
+    async fn defer_auto_resume_candidate(&self, store: &JobStore, rec: &JobRecord) -> Option<u64> {
+        let id_reload = rec.id.clone();
+        let st_reload = store.clone();
+        let stamp = tokio::task::spawn_blocking(move || {
+            st_reload.load(&id_reload).map(|r| r.updated_at_unix_secs)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(rec.updated_at_unix_secs);
+        let mut guard = self.inner.lock().await;
+        guard.auto_resume_deferred.insert(rec.id.clone(), stamp);
+        let obs_ok = guard.freshness != ObservationFreshness::AwaitingSnapshot
+            || guard.preempt_policy == PreemptPolicy::AllowConcurrent;
+        (!guard.shutting_down
+            && guard.auto_resume_cooldown.is_some()
+            && obs_ok
+            && guard.active_inferences.is_empty()
+            && guard.running.is_none()
+            && guard.admitting.is_none()
+            && guard.finalizing.is_empty())
+        .then_some(guard.auto_resume_generation)
     }
 
     /// Mark that the host supports `local_inference_observation.v1`, gating `PreemptOnInference`
@@ -1133,7 +1181,7 @@ impl TrainerSupervisor {
         self.schedule_auto_resume_if_idle().await;
     }
 
-    async fn clear_admitting(&self) {
+    pub(super) async fn clear_admitting(&self) {
         {
             let mut guard = self.inner.lock().await;
             guard.admitting = None;
@@ -1274,6 +1322,7 @@ impl TrainerSupervisor {
             auto_resume_idle_secs: guard
                 .auto_resume_cooldown
                 .map_or(0, |d| d.as_secs().max(u64::from(!d.is_zero()))),
+            max_temp_celsius: guard.max_temp_celsius,
         }
     }
 
