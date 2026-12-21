@@ -10,6 +10,7 @@ reclaimed immediately (`0 MB` idle GPU footprint).
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -18,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -127,10 +129,9 @@ def select_mlx_profile(
     }
 
 
-def stage_mlx_chat_dataset(sft_jsonl: Path, data_dir: Path) -> tuple[int, int]:
-    """Split `train_sft.jsonl` (`{"messages": ...}`) into MLX `train.jsonl` + `valid.jsonl`."""
+def _read_mlx_chat_rows(jsonl_path: Path) -> list[str]:
     rows: list[str] = []
-    with sft_jsonl.open("r", encoding="utf-8") as fh:
+    with jsonl_path.open("r", encoding="utf-8") as fh:
         for raw_line in fh:
             stripped = raw_line.strip()
             if not stripped:
@@ -139,15 +140,29 @@ def stage_mlx_chat_dataset(sft_jsonl: Path, data_dir: Path) -> tuple[int, int]:
             if not isinstance(parsed, dict) or not isinstance(
                 parsed.get("messages"), list
             ):
-                raise TypeError(f"{sft_jsonl} contains row without `messages` list")
+                raise TypeError(f"{jsonl_path} contains row without `messages` list")
             rows.append(
                 json.dumps({"messages": parsed["messages"]}, ensure_ascii=False)
             )
+    return rows
+
+
+def stage_mlx_chat_dataset(
+    sft_jsonl: Path, data_dir: Path, *, val_jsonl: Path | None = None
+) -> tuple[int, int]:
+    """Split `train_sft.jsonl` (`{"messages": ...}`) into MLX `train.jsonl` + `valid.jsonl`."""
+    rows = _read_mlx_chat_rows(sft_jsonl)
     if not rows:
         raise ValueError(f"{sft_jsonl} contains zero training examples")
 
     data_dir.mkdir(parents=True, exist_ok=True)
-    if len(rows) <= 2:
+    if val_jsonl is not None:
+        val_rows = _read_mlx_chat_rows(val_jsonl)
+        if not val_rows:
+            raise ValueError(f"{val_jsonl} contains zero validation examples")
+        train_rows = rows
+        valid_rows = val_rows
+    elif len(rows) <= 2:
         train_rows = rows
         valid_rows = [rows[-1]]
     else:
@@ -212,6 +227,7 @@ def build_mlx_lora_config(
     lora_alpha: int,
     profile: dict[str, Any],
     resume_adapter_file: Path | None = None,
+    save_every: int | None = None,
 ) -> dict[str, Any]:
     """Build a YAML-1.2-compatible JSON config dictionary for `mlx_lm` LoRA training."""
     val_count = train_examples if valid_examples is None else valid_examples
@@ -220,6 +236,11 @@ def build_mlx_lora_config(
     val_batches = min(4, max(1, val_count // batch_size))
     iters = max(4, math.ceil((train_examples * max(1, epochs)) / max(1, batch_size)))
     scale = round(float(lora_alpha) / float(max(1, lora_r)), 4)
+    effective_save_every = (
+        int(save_every)
+        if isinstance(save_every, int) and save_every > 0
+        else max(10, iters)
+    )
     cfg: dict[str, Any] = {
         "model": base_model,
         "train": True,
@@ -233,7 +254,7 @@ def build_mlx_lora_config(
         "learning_rate": float(learning_rate),
         "steps_per_report": 5,
         "steps_per_eval": max(10, iters),
-        "save_every": max(10, iters),
+        "save_every": effective_save_every,
         "adapter_path": str(adapter_dir),
         "max_seq_length": int(profile["max_seq_len"]),
         "grad_checkpoint": bool(profile["grad_checkpoint"]),
@@ -363,16 +384,193 @@ def _ensure_compat_adapter_filenames(adapter_dir: Path) -> None:
         shutil.copy2(peft_weights, mlx_weights)
 
 
+def _write_json_atomic_fsync(dest: Path, payload: dict[str, Any]) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.{os.getpid()}.tmp"
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(dest)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _matches_in_progress_stage(stage_dir: Path, expected_digest: str) -> bool:
+    marker = stage_dir / "in_progress_stage.json"
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        parsed = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("spec_sha256") == expected_digest
+
+
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
+
+def _is_valid_safetensors_file(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        size = path.stat().st_size
+        if size < 10:
+            return False
+        with path.open("rb") as fh:
+            header_len = int.from_bytes(fh.read(8), "little")
+            if (
+                header_len == 0
+                or header_len > 16 * 1024 * 1024
+                or 8 + header_len > size
+            ):
+                return False
+            header_raw = fh.read(header_len)
+        header = json.loads(header_raw.decode("utf-8"))
+        if not isinstance(header, dict):
+            return False
+        data_len = size - (8 + header_len)
+        tensor_count = 0
+        for key, meta in header.items():
+            if key == "__metadata__":
+                continue
+            if not isinstance(meta, dict):
+                return False
+            offsets = meta.get("data_offsets")
+            dtype = meta.get("dtype")
+            shape = meta.get("shape")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not all(
+                    isinstance(v, int) and not isinstance(v, bool) for v in offsets
+                )
+                or not isinstance(dtype, str)
+                or dtype not in _SAFETENSORS_DTYPE_BYTES
+                or not isinstance(shape, list)
+                or not all(
+                    isinstance(d, int) and not isinstance(d, bool) and d >= 0
+                    for d in shape
+                )
+            ):
+                return False
+            start, end = offsets[0], offsets[1]
+            if start < 0 or end < start or end > data_len:
+                return False
+            expected_bytes = _SAFETENSORS_DTYPE_BYTES[dtype]
+            for dim in shape:
+                expected_bytes *= dim
+            if end - start != expected_bytes:
+                return False
+            tensor_count += 1
+        return tensor_count > 0
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+
+
+def _resolve_mlx_model_source(base_model: str, base_model_revision: str | None) -> str:
+    if not base_model_revision:
+        return base_model
+    if Path(base_model).exists():
+        raise RuntimeError(
+            f"base_model_revision '{base_model_revision}' cannot be enforced on local path '{base_model}'"
+        )
+    try:
+        from huggingface_hub import (  # pyright: ignore[reportMissingImports]
+            snapshot_download,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            f"base_model_revision '{base_model_revision}' requires huggingface_hub.snapshot_download for MLX"
+        ) from exc
+    return str(snapshot_download(repo_id=base_model, revision=base_model_revision))
+
+
+def _write_mlx_worker_metrics(
+    out_dir: Path,
+    elapsed_secs: float,
+    *,
+    max_seq_len: int,
+    train_sft_sha256: str,
+    val_sft_sha256: str | None = None,
+    train_dpo_sha256: str | None = None,
+) -> None:
+    versions: dict[str, str] = {}
+    for pkg in ("mlx", "mlx-lm"):
+        try:
+            versions[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    metrics: dict[str, Any] = {
+        "trainer_versions": versions,
+        "elapsed_secs": round(elapsed_secs, 2),
+        "seed": 42,
+        "max_seq_len": max_seq_len,
+    }
+    if train_sft_sha256:
+        metrics["train_sft_sha256"] = train_sft_sha256
+    if val_sft_sha256:
+        metrics["val_sft_sha256"] = val_sft_sha256
+    if train_dpo_sha256:
+        metrics["train_dpo_sha256"] = train_dpo_sha256
+    try:
+        _write_json_atomic_fsync(out_dir / "worker-metrics.json", metrics)
+    except OSError as exc:
+        print(f"warning: failed writing worker-metrics.json: {exc}", file=sys.stderr)
+
+
 def run_worker_job(envelope: dict[str, Any]) -> None:
+    t0 = time.monotonic()
     job_id = str(envelope.get("job_id") or "")
     spec = envelope["spec"]
     base_model = str(spec["base_model"])
+    base_model_revision = spec.get("base_model_revision")
+    resolved_model = _resolve_mlx_model_source(
+        base_model, str(base_model_revision) if base_model_revision else None
+    )
     profile = select_mlx_profile(int(spec["max_seq_len"]))
     sft_path = Path(spec["train_sft_path"])
+    val_sft_raw = spec.get("val_sft_path")
+    val_sft_path: Path | None = None
+    if val_sft_raw:
+        val_sft_path = Path(val_sft_raw)
+        if val_sft_path.is_symlink() or not val_sft_path.is_file():
+            raise FileNotFoundError(
+                f"val_sft_path does not exist or is not a regular file: {val_sft_path}"
+            )
     dpo_path_raw = spec.get("train_dpo_path")
+    ckpt_steps = spec.get("checkpoint_interval_steps")
+    save_every = (
+        ckpt_steps
+        if isinstance(ckpt_steps, int)
+        and not isinstance(ckpt_steps, bool)
+        and ckpt_steps > 0
+        else None
+    )
     out_dir = Path(spec["output_dir"])
     sft_dir = out_dir / "sft"
     sft_adapter = sft_dir / "adapter"
+    train_sft_sha256 = _sha256_file(sft_path) if sft_path.is_file() else ""
+    val_sft_sha256 = _sha256_file(val_sft_path) if val_sft_path is not None else ""
+    train_dpo_sha256: str | None = None
 
     sft_digest = _spec_digest(
         {
@@ -380,8 +578,10 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             "job_id": job_id,
             "stage": "sft",
             "base_model": base_model,
+            "base_model_revision": base_model_revision,
             "preset": profile["preset"],
-            "train_sft_sha256": _sha256_file(sft_path) if sft_path.is_file() else "",
+            "train_sft_sha256": train_sft_sha256,
+            "val_sft_sha256": val_sft_sha256,
             "max_seq_len": profile["max_seq_len"],
             "lora_r": spec["lora_r"],
             "lora_alpha": spec["lora_alpha"],
@@ -391,13 +591,29 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     )
 
     if not _adapter_matches_spec(sft_adapter, sft_digest):
-        if sft_adapter.exists():
+        can_resume_mid_stage = (
+            _matches_in_progress_stage(sft_dir, sft_digest)
+            and not (sft_adapter / "worker_stage.json").exists()
+        )
+        partial_resume = (
+            adapter_resume_path(sft_adapter)
+            if (can_resume_mid_stage and sft_adapter.is_dir())
+            else None
+        )
+        if (
+            not can_resume_mid_stage or partial_resume is None
+        ) and sft_adapter.exists():
             shutil.rmtree(sft_adapter)
+        _write_json_atomic_fsync(
+            sft_dir / "in_progress_stage.json", {"spec_sha256": sft_digest}
+        )
         sft_data_dir = sft_dir / "mlx_data"
-        train_count, valid_count = stage_mlx_chat_dataset(sft_path, sft_data_dir)
+        train_count, valid_count = stage_mlx_chat_dataset(
+            sft_path, sft_data_dir, val_jsonl=val_sft_path
+        )
         sft_adapter.mkdir(parents=True, exist_ok=True)
         cfg = build_mlx_lora_config(
-            base_model=base_model,
+            base_model=resolved_model,
             data_dir=sft_data_dir,
             adapter_dir=sft_adapter,
             train_examples=train_count,
@@ -407,6 +623,8 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             lora_r=int(spec["lora_r"]),
             lora_alpha=int(spec["lora_alpha"]),
             profile=profile,
+            resume_adapter_file=partial_resume,
+            save_every=save_every,
         )
         cfg_path = sft_dir / "mlx_lora_config.yaml"
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
@@ -429,6 +647,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                 f"mlx_lm lora produced incomplete adapter at {sft_adapter}"
             )
         _write_stage_stamp(sft_adapter, sft_digest)
+        (sft_dir / "in_progress_stage.json").unlink(missing_ok=True)
     else:
         _emit_progress("sft", message="resumed cached MLX SFT adapter")
 
@@ -439,6 +658,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             dpo_dir = out_dir / "dpo"
             dpo_adapter = dpo_dir / "adapter"
             sft_weights = _adapter_weights_file(sft_adapter)
+            train_dpo_sha256 = _sha256_file(dpo_path)
             dpo_digest = _spec_digest(
                 {
                     "backend": "mlx-lora",
@@ -448,7 +668,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                     "sft_adapter_weights_sha256": _sha256_file(sft_weights)
                     if sft_weights is not None
                     else "",
-                    "train_dpo_sha256": _sha256_file(dpo_path),
+                    "train_dpo_sha256": train_dpo_sha256,
                     "max_seq_len": profile["max_seq_len"],
                     "dpo_learning_rate": spec["dpo_learning_rate"],
                     "dpo_epochs": spec["dpo_epochs"],
@@ -465,7 +685,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                     dpo_adapter.mkdir(parents=True, exist_ok=True)
                     resume_weights = adapter_resume_path(sft_adapter)
                     dpo_cfg = build_mlx_lora_config(
-                        base_model=base_model,
+                        base_model=resolved_model,
                         data_dir=dpo_data_dir,
                         adapter_dir=dpo_adapter,
                         train_examples=pair_count,
@@ -515,7 +735,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     _emit_progress(
         "fuse", completed=0, total=1, message="fusing MLX adapter to SafeTensors"
     )
-    fuse_rc = run_mlx_fuse(base_model, final_adapter, fused_dir)
+    fuse_rc = run_mlx_fuse(resolved_model, final_adapter, fused_dir)
     if fuse_rc != 0:
         raise RuntimeError(f"mlx_lm fuse exited with {fuse_rc}")
     _emit_progress("fuse", completed=1, total=1, message="fused SafeTensors ready")
@@ -528,13 +748,36 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         encoding="utf-8",
     )
     sel_tmp.replace(export_dir / "selected_adapter.json")
+    _write_mlx_worker_metrics(
+        out_dir,
+        time.monotonic() - t0,
+        max_seq_len=int(profile["max_seq_len"]),
+        train_sft_sha256=train_sft_sha256,
+        val_sft_sha256=val_sft_sha256 or None,
+        train_dpo_sha256=train_dpo_sha256,
+    )
 
 
 def adapter_resume_path(adapter_dir: Path) -> Path | None:
+    if not adapter_dir.is_dir() or adapter_dir.is_symlink():
+        return None
     cand = adapter_dir / "adapters.safetensors"
-    if cand.is_file():
+    if _is_valid_safetensors_file(cand):
         return cand
-    return _adapter_weights_file(adapter_dir)
+    numbered: list[tuple[int, Path]] = []
+    for entry in adapter_dir.iterdir():
+        if entry.name.endswith("_adapters.safetensors"):
+            prefix = entry.name.removesuffix("_adapters.safetensors")
+            if prefix.isdigit():
+                numbered.append((int(prefix), entry))
+    numbered.sort(key=lambda item: item[0], reverse=True)
+    for _step, entry in numbered:
+        if _is_valid_safetensors_file(entry):
+            return entry
+    fallback = _adapter_weights_file(adapter_dir)
+    if fallback is not None and _is_valid_safetensors_file(fallback):
+        return fallback
+    return None
 
 
 def main() -> int:
