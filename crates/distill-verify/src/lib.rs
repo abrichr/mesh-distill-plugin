@@ -4,12 +4,13 @@ mod exec;
 mod gate;
 mod open_traffic;
 mod rubric;
+mod shell_readonly;
 
 pub use exec::{canonical_equal, grade_exec_task};
 pub use gate::{
     Decision, EvalReport, GateCheckResults, GateStatus, GateThresholds, GoNoGoVerdict,
     SplitSummary, WinLossTie, compute_win_loss_tie, evaluate_go_no_go, format_comparison_markdown,
-    summarize_results, validate_matched_cohort,
+    summarize_results, validate_matched_cohort, validate_report_summary,
 };
 pub use open_traffic::{
     OpenTrafficTurnSpec, ToolChoicePolicy, extract_tool_calls_from_text, format_openai_tool_calls,

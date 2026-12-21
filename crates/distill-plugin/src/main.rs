@@ -18,7 +18,7 @@ use distill_export::{
 use distill_verify::{
     EvalReport, GateThresholds, compute_win_loss_tie, evaluate_go_no_go,
     format_comparison_markdown, grade_open_traffic_candidate, grade_task, grade_verdict,
-    infer_open_traffic_spec, validate_matched_cohort,
+    infer_open_traffic_spec, validate_matched_cohort, validate_report_summary,
 };
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
@@ -147,6 +147,10 @@ fn cmd_compare(base: &Path, tuned: &Path, teacher: Option<&Path>, json_out: bool
     let base_rep = load_report(base)?;
     let tuned_rep = load_report(tuned)?;
     let teacher_rep = teacher.map(load_report).transpose()?;
+    validate_report_summary(&base_rep)
+        .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
+    validate_report_summary(&tuned_rep)
+        .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
     validate_matched_cohort(&base_rep, &tuned_rep)
         .map_err(|reason| anyhow::anyhow!("refusing comparison: {reason}"))?;
 
@@ -270,6 +274,10 @@ fn cmd_promote(
 ) -> Result<()> {
     let base_rep = load_report(base_report)?;
     let tuned_rep = load_report(tuned_report)?;
+    validate_report_summary(&base_rep)
+        .map_err(|reason| anyhow::anyhow!("refusing promotion: {reason}"))?;
+    validate_report_summary(&tuned_rep)
+        .map_err(|reason| anyhow::anyhow!("refusing promotion: {reason}"))?;
     validate_matched_cohort(&base_rep, &tuned_rep)
         .map_err(|reason| anyhow::anyhow!("refusing promotion: {reason}"))?;
     if !allow_unverified_digest {

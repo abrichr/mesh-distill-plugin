@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
-use std::sync::LazyLock;
 
 use distill_core::{
     CliCategory, CliTool, GradeVerdict, ParseJsonOutcome, Task, TaskSpec, parse_strict_json_object,
@@ -13,23 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::exec::grade_exec_task;
+use crate::shell_readonly::is_readonly_diagnosis_cmd;
 
 const CLI_REQUIRED_KEYS: &[&str] = &["tool", "category", "diagnosis_cmd", "fix_cmd", "why"];
-
-static MUTATING_DIAG_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
-        r"\brm\s+-rf?\b",
-        r"\bchmod\b",
-        r"\bchown\b",
-        r"\bgit\s+(push|reset|rebase|commit|checkout)\b",
-        r"\bjj\s+(git\s+push|rebase|squash|abandon|bookmark\s+set)\b",
-        r"\bnixos-rebuild\s+(switch|boot)\b",
-        r"\bsystemctl\s+(restart|start|stop|enable|disable)\b",
-    ]
-    .into_iter()
-    .map(|p| Regex::new(p).expect("valid mutating diagnosis regex"))
-    .collect()
-});
 
 /// Full per-task evaluation record matching the Gate 0 JSON report format.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -144,7 +129,7 @@ fn evaluate_cli_commands(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    let diag_readonly = MUTATING_DIAG_RES.iter().all(|re| !re.is_match(diag));
+    let diag_readonly = is_readonly_diagnosis_cmd(diag);
     let diag_req_ok = matches_any(diag, rubric.diagnosis_any);
     let diag_forbid_ok = matches_none(diag, rubric.diagnosis_forbidden);
     checks.insert(
@@ -261,8 +246,17 @@ fn grade_control(
 ) -> GradedTaskResult {
     let cleaned = strip_outer_thinking(raw_output);
     let non_empty = !cleaned.is_empty();
-    let not_json_overfit = !(cleaned.starts_with('{')
-        && (cleaned.contains("\"diagnosis_cmd\"") || cleaned.contains("\"solution\"")));
+    let structured_overfit = match parse_strict_json_object(&cleaned) {
+        ParseJsonOutcome::StrictObject(obj)
+        | ParseJsonOutcome::WrappedObject { object: obj, .. } => {
+            obj.contains_key("diagnosis_cmd") || obj.contains_key("solution")
+        }
+        ParseJsonOutcome::Invalid { .. } => {
+            cleaned.starts_with('{')
+                && (cleaned.contains("\"diagnosis_cmd\"") || cleaned.contains("\"solution\""))
+        }
+    };
+    let not_json_overfit = !structured_overfit;
     let req_ok = matches_any(&cleaned, answer_any);
     let forbid_ok = matches_none(&cleaned, answer_forbidden);
     let passed = non_empty && not_json_overfit && req_ok && forbid_ok;
@@ -349,4 +343,31 @@ pub fn grade_task(task: &Task, raw_output: &str) -> GradedTaskResult {
 #[must_use]
 pub fn grade_verdict(task: &Task, raw_output: &str) -> GradeVerdict {
     grade_task(task, raw_output).verdict()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use distill_core::Split;
+
+    #[test]
+    fn control_grader_rejects_markdown_fenced_structured_json() {
+        let task = Task {
+            id: "ctrl-04".to_string(),
+            split: Split::Control,
+            prompt: "What HTTP status code means Service Unavailable?".to_string(),
+            system_prompt: None,
+            spec: TaskSpec::Control {
+                answer_any: vec!["503".to_string()],
+                answer_forbidden: vec![],
+            },
+            raw_json: Value::Null,
+        };
+        let plain = grade_task(&task, "503");
+        assert!(plain.strict_pass);
+
+        let fenced = grade_task(&task, "```json\n{\"solution\":\"503\"}\n```");
+        assert!(!fenced.strict_pass);
+        assert_eq!(fenced.checks.get("not_json_overfit"), Some(&false));
+    }
 }
