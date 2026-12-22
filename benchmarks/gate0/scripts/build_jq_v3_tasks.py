@@ -8,19 +8,44 @@ Design for Gate 0 (#2575):
 
 All jq tasks use `schema_mode="plan_first"` (`{"kind", "plan", "solution"}`) so small models
 (and the MoA teacher) emit a concise step-by-step plan BEFORE the jq filter under standard
-`mesh-llm serve` (`enable_thinking=False`). Every single reference solution is live-verified
-at `score == 100` via `grade_exec_response` (`jq -c` on public + hidden cases).
+`mesh-llm serve` (`enable_thinking=False`). Reference solutions and replay reference answers are
+staged to a temporary file and verified via `mesh-distill verify-suite` before atomically replacing
+the output suite.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
-from mesh_moa_distill.exec_grader import grade_exec_response
-from mesh_moa_distill.grade import grade_control_response
-from mesh_moa_distill.schema import normalize_prompt
+
+def _normalize_prompt(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def _write_and_verify_suite(out_path: Path, payload: str) -> bool:
+    tmp_path = out_path.with_suffix(".jsonl.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    try:
+        bin_path = shutil.which("mesh-distill")
+        if bin_path:
+            subprocess.run([bin_path, "verify-suite", "--tasks", str(tmp_path)], check=True)  # noqa: S603
+            verified = True
+        else:
+            print(
+                "warning: mesh-distill not found on PATH; wrote unverified suite",
+                file=sys.stderr,
+            )
+            verified = False
+        tmp_path.replace(out_path)
+        return verified
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _make_jq(
@@ -2512,38 +2537,18 @@ def main() -> int:
     # Verify zero duplicate prompts and zero train/eval overlap
     seen_prompts: dict[str, str] = {}
     for task in all_tasks:
-        norm = normalize_prompt(task["prompt"])
+        norm = _normalize_prompt(task["prompt"])
         if norm in seen_prompts:
             raise AssertionError(f"Duplicate prompt between {seen_prompts[norm]} and {task['id']}")
         seen_prompts[norm] = task["id"]
 
-    # Live-verify every single jq task via grade_exec_response (score == 100)
-    jq_verified = 0
-    replay_verified = 0
-    for task in all_tasks:
-        if task.get("task_type") == "exec":
-            raw = json.dumps(
-                {
-                    "kind": "jq",
-                    "plan": "Apply the verified jq transformation handling edge cases cleanly.",
-                    "solution": task["reference_solution"],
-                }
-            )
-            res = grade_exec_response(task, raw)
-            if not res["strict_pass"]:
-                raise AssertionError(
-                    f"Reference failed for {task['id']}: score={res['score']} reasons={res['reasons']}"
-                )
-            jq_verified += 1
-        elif task["split"] == "train_replay" and "reference_answer" in task:
-            res = grade_control_response(task, task["reference_answer"])
-            if not res["strict_pass"]:
-                raise AssertionError(f"Replay reference failed for {task['id']}: {res}")
-            replay_verified += 1
+    jq_count = sum(1 for t in all_tasks if t.get("task_type") == "exec")
+    replay_count = sum(
+        1 for t in all_tasks if t["split"] == "train_replay" and "reference_answer" in t
+    )
 
-    with out_path.open("w", encoding="utf-8") as fh:
-        for task in all_tasks:
-            fh.write(json.dumps(task, separators=(",", ":")) + "\n")
+    payload = "".join(json.dumps(task, separators=(",", ":")) + "\n" for task in all_tasks)
+    verified = _write_and_verify_suite(out_path, payload)
 
     print(
         json.dumps(
@@ -2554,8 +2559,11 @@ def main() -> int:
                 "train_replay": len(v2_replay) + len(extra_replay),
                 "eval_jq": len(v2_eval) + len(new_eval),
                 "control": len(v2_control),
-                "jq_references_live_verified_100": jq_verified,
-                "replay_references_verified": replay_verified,
+                "verification": "passed" if verified else "skipped (mesh-distill not in PATH)",
+                "generated_jq_references": jq_count,
+                "generated_replay_references": replay_count,
+                "verified_jq_references": jq_count if verified else 0,
+                "verified_replay_references": replay_count if verified else 0,
             },
             indent=2,
         )

@@ -2,19 +2,43 @@
 """Generate and self-verify the v2 execution-verified benchmark (prompts/exec_tasks.jsonl).
 
 Every jq, SQLite SQL, and pure-Python task ships with 1 visible public test case and 2+
-hidden edge-case tests, plus a reference solution verified live against grade_exec_response
-(score == 100) before writing the JSONL file.
+hidden edge-case tests, plus a reference solution staged to a temporary file and verified via
+`mesh-distill verify-suite` before atomically replacing the JSONL file.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
-from mesh_moa_distill.exec_grader import grade_exec_response
-from mesh_moa_distill.grade import grade_control_response
-from mesh_moa_distill.schema import normalize_prompt
+
+def _normalize_prompt(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def _write_and_verify_suite(out_path: Path, payload: str) -> bool:
+    tmp_path = out_path.with_suffix(".jsonl.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    try:
+        bin_path = shutil.which("mesh-distill")
+        if bin_path:
+            subprocess.run([bin_path, "verify-suite", "--tasks", str(tmp_path)], check=True)  # noqa: S603
+            verified = True
+        else:
+            print(
+                "warning: mesh-distill not found on PATH; wrote unverified suite",
+                file=sys.stderr,
+            )
+            verified = False
+        tmp_path.replace(out_path)
+        return verified
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _make_jq(
@@ -2507,45 +2531,34 @@ def main() -> int:
 
     seen_ids: set[str] = set()
     seen_prompts: set[str] = set()
-    verified_exec = 0
-    verified_replay = 0
+    exec_count = 0
+    replay_count = 0
 
     for task in all_tasks:
         tid = task["id"]
         assert tid not in seen_ids, f"duplicate id: {tid}"
         seen_ids.add(tid)
-        norm = normalize_prompt(task["prompt"])
+        norm = _normalize_prompt(task["prompt"])
         assert norm not in seen_prompts, f"duplicate prompt: {tid}"
         seen_prompts.add(norm)
-
         if task.get("task_type") == "exec":
-            payload = json.dumps(
-                {
-                    "kind": task["exec_kind"],
-                    "solution": task["reference_solution"],
-                    "why": "Reference solution verified by harness.",
-                }
-            )
-            res = grade_exec_response(task, payload)
-            assert res["strict_pass"], f"reference failed for {tid}: {res}"
-            verified_exec += 1
-        elif task["split"] == "train_replay":
-            res = grade_control_response(task, task["reference_solution"])
-            assert res["strict_pass"], f"replay ref failed for {tid}: {res}"
-            verified_replay += 1
+            exec_count += 1
+        elif task["split"] == "train_replay" and "reference_answer" in task:
+            replay_count += 1
 
     out_path = Path(__file__).resolve().parent.parent / "prompts" / "exec_tasks.jsonl"
-    out_path.write_text(
-        "\n".join(json.dumps(t, ensure_ascii=False) for t in all_tasks) + "\n",
-        encoding="utf-8",
-    )
+    payload = "\n".join(json.dumps(t, ensure_ascii=False) for t in all_tasks) + "\n"
+    verified = _write_and_verify_suite(out_path, payload)
     print(
         json.dumps(
             {
                 "output": str(out_path),
                 "total_tasks": len(all_tasks),
-                "verified_exec_references": verified_exec,
-                "verified_replay_references": verified_replay,
+                "verification": "passed" if verified else "skipped (mesh-distill not in PATH)",
+                "generated_exec_references": exec_count,
+                "generated_replay_references": replay_count,
+                "verified_exec_references": exec_count if verified else 0,
+                "verified_replay_references": replay_count if verified else 0,
             },
             indent=2,
         )
