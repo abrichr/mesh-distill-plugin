@@ -62,14 +62,54 @@ def _adapter_matches_spec(adapter_dir: Path, expected_digest: str) -> bool:
     return isinstance(stamp, dict) and stamp.get("spec_sha256") == expected_digest
 
 
-def _write_stage_stamp(adapter_dir: Path, spec_sha256: str) -> None:
+def _write_stage_stamp(
+    adapter_dir: Path,
+    spec_sha256: str,
+    telemetry: dict[str, Any] | None = None,
+) -> None:
     stamp_path = adapter_dir / "worker_stage.json"
     tmp_path = adapter_dir / f".worker_stage.{os.getpid()}.tmp"
-    tmp_path.write_text(
-        json.dumps({"spec_sha256": spec_sha256}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    payload: dict[str, Any] = {"spec_sha256": spec_sha256}
+    if telemetry:
+        samples = telemetry.get("tokens_per_sec_samples")
+        if isinstance(samples, list) and samples:
+            payload["tokens_per_sec_samples"] = samples
+        peak = telemetry.get("peak_mem_mib")
+        if isinstance(peak, int) and not isinstance(peak, bool) and peak > 0:
+            payload["peak_mem_mib"] = peak
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(stamp_path)
+
+
+def _merge_stage_stamp_telemetry(adapter_dir: Path, target: dict[str, Any]) -> None:
+    stamp_path = adapter_dir / "worker_stage.json"
+    if stamp_path.is_symlink() or not stamp_path.is_file():
+        return
+    try:
+        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(stamp, dict):
+        return
+    samples = stamp.get("tokens_per_sec_samples")
+    if isinstance(samples, list):
+        valid = [
+            float(v)
+            for v in samples
+            if isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and math.isfinite(v)
+            and v > 0.0
+        ]
+        if valid:
+            target.setdefault("tokens_per_sec_samples", []).extend(valid)
+    peak = stamp.get("peak_mem_mib")
+    if (
+        isinstance(peak, int)
+        and not isinstance(peak, bool)
+        and peak > target.get("peak_mem_mib", 0)
+    ):
+        target["peak_mem_mib"] = peak
 
 
 def _probe_unified_memory_bytes() -> int | None:
@@ -274,6 +314,10 @@ _MISSING_MODULE_RE = re.compile(
     r"ModuleNotFoundError:\s+No module named ['\"]([^'\"]+)['\"]"
 )
 _MLX_ITER_RE = re.compile(r"Iter\s+(\d+):\s+Train loss\s+([0-9]+(?:\.[0-9]+)?)")
+_MLX_TOKENS_SEC_RE = re.compile(r"Tokens/sec\s+([0-9]+(?:\.[0-9]+)?)")
+_MLX_PEAK_MEM_GB_RE = re.compile(
+    r"peak(?:\s+mem(?:ory)?)?[:\s]+([0-9]+(?:\.[0-9]+)?)\s*GB", re.IGNORECASE
+)
 
 
 def _emit_progress(
@@ -304,6 +348,7 @@ def _run_mlx_subprocess(
     *,
     progress_stage: str | None = None,
     total_iters: int | None = None,
+    telemetry: dict[str, Any] | None = None,
 ) -> int:
     missing_mod: str | None = None
     with subprocess.Popen(
@@ -320,6 +365,24 @@ def _run_mlx_subprocess(
             match = _MISSING_MODULE_RE.search(line)
             if match is not None:
                 missing_mod = match.group(1)
+            if telemetry is not None:
+                tps_match = _MLX_TOKENS_SEC_RE.search(line)
+                if tps_match is not None:
+                    tps = float(tps_match.group(1))
+                    if math.isfinite(tps) and tps > 0.0:
+                        samples: list[float] = telemetry.setdefault(
+                            "tokens_per_sec_samples", []
+                        )
+                        samples.append(tps)
+                mem_match = _MLX_PEAK_MEM_GB_RE.search(line)
+                if mem_match is not None:
+                    gb = float(mem_match.group(1))
+                    if math.isfinite(gb) and gb > 0.0:
+                        # mlx_lm divides peak bytes by 1e9 (decimal GB); convert to MiB.
+                        mib = round(gb * 1_000_000_000.0 / (1024.0 * 1024.0))
+                        prev_mib = telemetry.get("peak_mem_mib", 0)
+                        if mib > prev_mib:
+                            telemetry["peak_mem_mib"] = mib
             if progress_stage is not None:
                 iter_match = _MLX_ITER_RE.search(line)
                 if iter_match is not None:
@@ -351,10 +414,14 @@ def run_mlx_lora(
     *,
     progress_stage: str | None = None,
     total_iters: int | None = None,
+    telemetry: dict[str, Any] | None = None,
 ) -> int:
     cmd = [*_mlx_module_cmd("lora"), "--config", str(config_path)]
     return _run_mlx_subprocess(
-        cmd, progress_stage=progress_stage, total_iters=total_iters
+        cmd,
+        progress_stage=progress_stage,
+        total_iters=total_iters,
+        telemetry=telemetry,
     )
 
 
@@ -512,6 +579,8 @@ def _write_mlx_worker_metrics(
     train_sft_sha256: str,
     val_sft_sha256: str | None = None,
     train_dpo_sha256: str | None = None,
+    tokens_per_sec: float | None = None,
+    peak_mem_mib: int | None = None,
 ) -> None:
     versions: dict[str, str] = {}
     for pkg in ("mlx", "mlx-lm"):
@@ -531,6 +600,14 @@ def _write_mlx_worker_metrics(
         metrics["val_sft_sha256"] = val_sft_sha256
     if train_dpo_sha256:
         metrics["train_dpo_sha256"] = train_dpo_sha256
+    if (
+        tokens_per_sec is not None
+        and math.isfinite(tokens_per_sec)
+        and tokens_per_sec > 0.0
+    ):
+        metrics["tokens_per_sec"] = round(tokens_per_sec, 2)
+    if peak_mem_mib is not None and peak_mem_mib > 0:
+        metrics["peak_mem_mib"] = peak_mem_mib
     try:
         _write_json_atomic_fsync(out_dir / "worker-metrics.json", metrics)
     except OSError as exc:
@@ -571,6 +648,7 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
     train_sft_sha256 = _sha256_file(sft_path) if sft_path.is_file() else ""
     val_sft_sha256 = _sha256_file(val_sft_path) if val_sft_path is not None else ""
     train_dpo_sha256: str | None = None
+    mlx_telemetry: dict[str, Any] = {}
 
     sft_digest = _spec_digest(
         {
@@ -635,7 +713,13 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             total=sft_iters,
             message=f"starting MLX SFT ({profile['preset']})",
         )
-        sft_rc = run_mlx_lora(cfg_path, progress_stage="sft", total_iters=sft_iters)
+        sft_stage_tel: dict[str, Any] = {}
+        sft_rc = run_mlx_lora(
+            cfg_path,
+            progress_stage="sft",
+            total_iters=sft_iters,
+            telemetry=sft_stage_tel,
+        )
         if sft_rc != 0:
             raise RuntimeError(f"mlx_lm lora SFT exited with {sft_rc}")
         _ensure_compat_adapter_filenames(sft_adapter)
@@ -646,9 +730,11 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
             raise RuntimeError(
                 f"mlx_lm lora produced incomplete adapter at {sft_adapter}"
             )
-        _write_stage_stamp(sft_adapter, sft_digest)
+        _write_stage_stamp(sft_adapter, sft_digest, telemetry=sft_stage_tel)
+        _merge_stage_stamp_telemetry(sft_adapter, mlx_telemetry)
         (sft_dir / "in_progress_stage.json").unlink(missing_ok=True)
     else:
+        _merge_stage_stamp_telemetry(sft_adapter, mlx_telemetry)
         _emit_progress("sft", message="resumed cached MLX SFT adapter")
 
     final_adapter = sft_adapter
@@ -708,8 +794,12 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                         total=dpo_iters,
                         message="starting MLX preference refinement",
                     )
+                    dpo_stage_tel: dict[str, Any] = {}
                     dpo_rc = run_mlx_lora(
-                        dpo_cfg_path, progress_stage="dpo", total_iters=dpo_iters
+                        dpo_cfg_path,
+                        progress_stage="dpo",
+                        total_iters=dpo_iters,
+                        telemetry=dpo_stage_tel,
                     )
                     if dpo_rc != 0:
                         raise RuntimeError(
@@ -723,9 +813,11 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
                         raise RuntimeError(
                             f"mlx_lm preference stage produced incomplete adapter at {dpo_adapter}"
                         )
-                    _write_stage_stamp(dpo_adapter, dpo_digest)
+                    _write_stage_stamp(dpo_adapter, dpo_digest, telemetry=dpo_stage_tel)
+                    _merge_stage_stamp_telemetry(dpo_adapter, mlx_telemetry)
                     final_adapter = dpo_adapter
             else:
+                _merge_stage_stamp_telemetry(dpo_adapter, mlx_telemetry)
                 _emit_progress("dpo", message="resumed cached MLX DPO adapter")
                 final_adapter = dpo_adapter
     elif (out_dir / "dpo").exists():
@@ -748,6 +840,9 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         encoding="utf-8",
     )
     sel_tmp.replace(export_dir / "selected_adapter.json")
+    tps_samples: list[float] = mlx_telemetry.get("tokens_per_sec_samples", [])
+    mean_tps = sum(tps_samples) / len(tps_samples) if tps_samples else None
+    peak_mem_mib = mlx_telemetry.get("peak_mem_mib")
     _write_mlx_worker_metrics(
         out_dir,
         time.monotonic() - t0,
@@ -755,6 +850,8 @@ def run_worker_job(envelope: dict[str, Any]) -> None:
         train_sft_sha256=train_sft_sha256,
         val_sft_sha256=val_sft_sha256 or None,
         train_dpo_sha256=train_dpo_sha256,
+        tokens_per_sec=mean_tps,
+        peak_mem_mib=peak_mem_mib if isinstance(peak_mem_mib, int) else None,
     )
 
 
