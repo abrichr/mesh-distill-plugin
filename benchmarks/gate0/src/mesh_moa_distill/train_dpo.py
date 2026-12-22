@@ -9,7 +9,39 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .train_lora import _apply_chat_template, _pretrained_dtype_kwarg, sha256_file
+from .train_lora import (
+    _apply_chat_template,
+    _pretrained_dtype_kwarg,
+    compute_tokens_per_sec,
+    sha256_file,
+)
+
+
+def count_dpo_epoch_tokens(tokenizer: Any, rows: Any, max_seq_len: int) -> int:
+    """Count total chosen + rejected tokens processed in one DPO epoch.
+
+    Uses TRL's pre-tokenized `prompt_input_ids`/`chosen_input_ids`/`rejected_input_ids` when
+    present on `trainer.train_dataset`; otherwise encodes plain-string rows and mirrors TRL's
+    EOS append + `max_seq_len` cap per branch.
+    """
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    total = 0
+    for row in rows:
+        if "prompt_input_ids" in row and "chosen_input_ids" in row and "rejected_input_ids" in row:
+            p_len = len(row["prompt_input_ids"])
+            c_len = len(row["chosen_input_ids"])
+            r_len = len(row["rejected_input_ids"])
+            total += min(p_len + c_len, max_seq_len) + min(p_len + r_len, max_seq_len)
+            continue
+        p_ids = tokenizer.encode(row["prompt"], add_special_tokens=False)
+        c_ids = tokenizer.encode(row["chosen"], add_special_tokens=False)
+        r_ids = tokenizer.encode(row["rejected"], add_special_tokens=False)
+        c_eos = 1 if (eos_id is not None and (not c_ids or c_ids[-1] != eos_id)) else 0
+        r_eos = 1 if (eos_id is not None and (not r_ids or r_ids[-1] != eos_id)) else 0
+        total += min(len(p_ids) + len(c_ids) + c_eos, max_seq_len) + min(
+            len(p_ids) + len(r_ids) + r_eos, max_seq_len
+        )
+    return total
 
 
 def format_dpo_row(tokenizer: Any, row: dict[str, Any]) -> dict[str, str]:
@@ -167,6 +199,35 @@ def run_dpo_training(
     train_out = trainer.train()
     wall_s = round(time.monotonic() - t0, 2)
 
+    state_epoch = getattr(getattr(trainer, "state", None), "epoch", None)
+    if (
+        isinstance(state_epoch, (int, float))
+        and not isinstance(state_epoch, bool)
+        and math.isfinite(state_epoch)
+        and state_epoch > 0
+    ):
+        final_epoch = float(state_epoch)
+    else:
+        metrics_epoch = (
+            train_out.metrics.get("epoch", epochs)
+            if isinstance(getattr(train_out, "metrics", None), dict)
+            else epochs
+        )
+        final_epoch = (
+            float(metrics_epoch)
+            if isinstance(metrics_epoch, (int, float))
+            and not isinstance(metrics_epoch, bool)
+            and math.isfinite(metrics_epoch)
+            and metrics_epoch > 0
+            else float(epochs)
+        )
+    tokenized_rows = getattr(trainer, "train_dataset", None)
+    epoch_tokens = count_dpo_epoch_tokens(
+        tokenizer, tokenized_rows if tokenized_rows is not None else train_ds, max_seq_len
+    )
+    trained_tokens = round(epoch_tokens * final_epoch)
+    tokens_per_sec = compute_tokens_per_sec(trained_tokens, wall_s)
+
     import shutil
 
     adapter_dir = output_dir / "adapter"
@@ -194,6 +255,7 @@ def run_dpo_training(
         "learning_rate": learning_rate,
         "epochs": epochs,
         "wall_seconds": wall_s,
+        "trained_tokens": trained_tokens,
         "global_step": train_out.global_step,
         "training_loss": round(float(train_out.training_loss), 4),
         "peak_vram_mib": round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
@@ -201,6 +263,8 @@ def run_dpo_training(
         else 0.0,
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
     }
+    if tokens_per_sec is not None:
+        telemetry["tokens_per_sec"] = tokens_per_sec
     (output_dir / "dpo_config.json").write_text(
         json.dumps(telemetry, indent=2) + "\n", encoding="utf-8"
     )
