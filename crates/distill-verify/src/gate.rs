@@ -930,6 +930,13 @@ pub fn validate_report_summary(report: &EvalReport) -> Result<(), String> {
         }
     }
     if report.results.is_empty() {
+        if report.summary.values().any(|s| !s.slices.is_empty()) {
+            return Err(format!(
+                "report `{}` has slice summaries without per-task results; \
+                 sliced evaluation reports require per-task results",
+                report.model
+            ));
+        }
         return Ok(());
     }
     for row in &report.results {
@@ -1020,26 +1027,18 @@ fn validate_cohort_slices(base: &EvalReport, tuned: &EvalReport) -> Result<(), S
     }
 
     for split in ["eval", "control"] {
-        let b_counts: BTreeMap<&str, usize> = base
-            .summary
-            .get(split)
-            .map(|s| {
-                s.slices
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.count))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let t_counts: BTreeMap<&str, usize> = tuned
-            .summary
-            .get(split)
-            .map(|s| {
-                s.slices
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.count))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let b_counts: BTreeMap<&str, usize> = base.summary.get(split).map_or_default(|s| {
+            s.slices
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.count))
+                .collect()
+        });
+        let t_counts: BTreeMap<&str, usize> = tuned.summary.get(split).map_or_default(|s| {
+            s.slices
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.count))
+                .collect()
+        });
         if b_counts != t_counts {
             return Err(format!(
                 "split `{split}` slice counts mismatch between base ({b_counts:?}) and tuned ({t_counts:?})"
@@ -1882,6 +1881,28 @@ mod tests {
             .expect("eval split")
             .mean_reasoning_score = 60.0;
         assert!(validate_report_summary(&rep).is_err());
+
+        // Summary-only sliced report (non-empty slices with empty results) must be rejected,
+        // while summary-only unsliced reports remain allowed.
+        let summary_only_sliced = EvalReport {
+            model: "teacher-sliced-summary-only".to_string(),
+            base_url: None,
+            tasks_file: None,
+            tasks_sha256: None,
+            model_sha256: None,
+            summary: summarize_results(std::slice::from_ref(&rep.results[0])),
+            results: vec![],
+        };
+        assert!(validate_report_summary(&summary_only_sliced).is_err());
+
+        let mut summary_only_unsliced = summary_only_sliced;
+        summary_only_unsliced
+            .summary
+            .get_mut("eval")
+            .expect("eval split")
+            .slices
+            .clear();
+        assert!(validate_report_summary(&summary_only_unsliced).is_ok());
     }
 
     #[test]
